@@ -1,0 +1,13 @@
+[package]
+name = "scratchy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+tray-icon = { version = "0.28.0", default-features = false }
+windows-registry = "0.101.0"
+
+[build-dependencies]
+winresource = "0.1.34"
