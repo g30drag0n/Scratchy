@@ -60,3 +60,7 @@ $env:APPDATA = "$PWD\target\dev"; cargo run
 | `build.rs` | Embeds the logo in the exe |
 
 Built with [egui](https://github.com/emilk/egui).
+
+## License
+
+[MIT](LICENSE): free to use, change and share.
