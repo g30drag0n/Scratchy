@@ -180,15 +180,26 @@ impl ScratchyApp {
         if let Some(error) = &self.storage_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if editor(
+        let mut output = editor(
             ui,
             "scratch",
             &mut self.scratch,
             "Scratch something down...",
-        )
-        .changed()
-            && self.save_path.is_some()
+        );
+        let changed = output.response.changed();
+        if changed
+            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            && let Some(range) = output.cursor_range
+            && let Some(cursor) = continue_list(&mut self.scratch, range.primary.index.0)
         {
+            let cursor = egui::text::CCursor::new(cursor);
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+            output.state.store(ui.ctx(), output.response.id);
+        }
+        if changed && self.save_path.is_some() {
             self.edited_at = Some(Instant::now());
             ui.ctx().request_repaint_after(AUTOSAVE_DELAY);
         }
@@ -209,7 +220,8 @@ impl ScratchyApp {
         if let Some(Err(error)) = &self.json_check {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if editor(ui, "json", &mut self.json, "Drop your tangled JSON here...").changed() {
+        let output = editor(ui, "json", &mut self.json, "Drop your tangled JSON here...");
+        if output.response.changed() {
             self.json_check = None;
         }
     }
@@ -276,32 +288,117 @@ impl eframe::App for ScratchyApp {
 }
 
 /// A scrolling monospace editor that fills the remaining space.
-fn editor(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str) -> egui::Response {
+fn editor(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: &mut String,
+    hint: &str,
+) -> egui::text_edit::TextEditOutput {
     theme::cat_ears(ui);
     let size = ui.available_size();
     let response = egui::ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink(false)
         .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(text)
-                    .id_salt(id)
-                    .code_editor()
-                    .hint_text(hint)
-                    .desired_width(f32::INFINITY)
-                    .min_size(size),
-            )
+            egui::TextEdit::multiline(text)
+                .id_salt(id)
+                .code_editor()
+                .hint_text(hint)
+                .desired_width(f32::INFINITY)
+                .min_size(size)
+                .show(ui)
         })
         .inner;
     if text.is_empty() {
-        theme::claw_marks(ui.painter(), response.rect);
+        theme::claw_marks(ui.painter(), response.response.rect);
     }
     response
+}
+
+/// Call after Enter put a newline just before `cursor` (a char index, not a byte index).
+/// If the line above is a `- ` or `1. ` item, starts the next item with the same indent.
+/// If that item is empty, removes it instead, which ends the list.
+/// Returns the new cursor, or `None` if the line above isn't a list item.
+fn continue_list(text: &mut String, cursor: usize) -> Option<usize> {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(index, _)| index);
+    let above = text[..end].strip_suffix('\n')?;
+    let line_start = above.rfind('\n').map_or(0, |index| index + 1);
+    let line = &above[line_start..];
+    let body = line.trim_start_matches([' ', '\t']);
+    let indent = &line[..line.len() - body.len()];
+
+    let (next_marker, content) = if let Some(content) = body.strip_prefix("- ") {
+        ("- ".to_owned(), content)
+    } else {
+        let (number, content) = body.split_once(". ")?;
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let next = number.parse::<u64>().ok()?.checked_add(1)?;
+        (format!("{next}. "), content)
+    };
+
+    if content.trim().is_empty() {
+        let removed = line.chars().count() + 1;
+        text.replace_range(line_start..end, "");
+        return Some(cursor - removed);
+    }
+    let marker = format!("{indent}{next_marker}");
+    text.insert_str(end, &marker);
+    Some(cursor + marker.chars().count())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `continue_list` with the cursor at `|`, returning the text with `|` at the new cursor.
+    fn enter(text: &str) -> Option<String> {
+        let cursor = text.chars().position(|c| c == '|').unwrap();
+        let mut text = text.replace('|', "");
+        let cursor = continue_list(&mut text, cursor)?;
+        let byte = text.char_indices().nth(cursor).map_or(text.len(), |(i, _)| i);
+        text.insert(byte, '|');
+        Some(text)
+    }
+
+    #[test]
+    fn bullets_continue_with_the_same_indent() {
+        assert_eq!(enter("- a\n|").unwrap(), "- a\n- |");
+        assert_eq!(enter("x\n  - a\n|").unwrap(), "x\n  - a\n  - |");
+    }
+
+    #[test]
+    fn numbers_count_up() {
+        assert_eq!(enter("9. a\n|").unwrap(), "9. a\n10. |");
+    }
+
+    #[test]
+    fn enter_mid_item_splits_it_into_two_items() {
+        assert_eq!(enter("1. ab\n|cd").unwrap(), "1. ab\n2. |cd");
+    }
+
+    #[test]
+    fn enter_on_an_empty_item_ends_the_list() {
+        assert_eq!(enter("- a\n- \n|").unwrap(), "- a\n|");
+        assert_eq!(enter("1. a\n  2. \n|").unwrap(), "1. a\n|");
+    }
+
+    #[test]
+    fn non_list_lines_are_left_alone() {
+        assert_eq!(enter("plain\n|"), None);
+        assert_eq!(enter("-no space\n|"), None);
+        assert_eq!(enter("v1. x\n|"), None);
+        assert_eq!(enter("no newline|"), None);
+    }
+
+    #[test]
+    fn cursor_is_counted_in_chars_not_bytes() {
+        assert_eq!(enter("- ü\n|ö").unwrap(), "- ü\n- |ö");
+    }
 
     #[test]
     fn invalid_json_keeps_the_text_and_reports_position() {
